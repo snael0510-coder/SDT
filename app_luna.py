@@ -1,6 +1,6 @@
 """SDT Guided Emotional Reflection: participant-facing pilot web chat.
 
-Run: python -m streamlit run app.py
+Run: python -m streamlit run app_luna.py
 The prompt and API key are server-side only; participants never get a settings editor.
 """
 
@@ -17,9 +17,9 @@ from pathlib import Path
 from uuid import uuid4
 import streamlit as st
 from dotenv import load_dotenv
+from openai import APIConnectionError
 from llm_connection import (
     KEY_SETTINGS,
-    PROVIDER_LABELS,
     configured_model,
     configured_provider,
     create_llm_client,
@@ -28,15 +28,16 @@ from llm_connection import (
 from supabase import create_client
 from session_flow import (
     CLOSING_MESSAGE,
-    DEFAULT_SESSION_SECONDS,
+    PHASES,
+    SESSION_SECONDS,
+    STOP_OUTCOMES,
     build_instructions,
-    current_phase as shared_current_phase,
+    parse_reply,
     read_prompt,
 )
 
 ROOT = Path(__file__).resolve().parent
 load_dotenv(ROOT / ".env")
-PROMPT_FILE = ROOT / "prompt.txt"
 
 
 def get_server_prompt() -> str:
@@ -44,10 +45,21 @@ def get_server_prompt() -> str:
 
 
 LOG_DIR = ROOT / "logs"
-SESSION_SECONDS = int(os.getenv("SESSION_SECONDS", str(DEFAULT_SESSION_SECONDS)))
-if SESSION_SECONDS <= 0:
-    raise ValueError("SESSION_SECONDS must be positive")
-PROMPT_VERSION = os.getenv("PROMPT_VERSION", "SDT_Timed_V1")
+PROMPT_VERSION = os.getenv("PROMPT_VERSION", "SDT_Timed_V2")
+API_TIMEOUT_SECONDS = 60.0
+CHAT_MAX_OUTPUT_TOKENS = 3000
+SUMMARY_MAX_OUTPUT_TOKENS = 4000
+API_MAX_ATTEMPTS = 2
+CHAT_ERROR_MESSAGE = "응답을 생성하지 못했습니다. 한 번 더 말해주세요"
+
+
+def make_greeting(participant: str) -> str:
+    return (
+        f"{participant}님, 안녕하세요! 오늘은 함께 {participant}님의 경험과 그때 느꼈던 감정을 살펴보려고 해요. "
+        "자신의 감정을 조금 더 깊이 이해하고, 함께 마음의 부담을 덜어낼 수 있도록 "
+        "솔직하고 편안하게 이야기를 나눠봐요.\n\n"
+        "최근에 마음이 힘들거나 고민이 되었던 경험이나 상황이 있다면 편하게 이야기해 주시겠어요?"
+    )
 
 # No sidebar, prompt editor, API-key control, or researcher debug tools in participant UI.
 st.set_page_config(
@@ -75,7 +87,8 @@ try:
 except ValueError:
     st.error("AI 연결 서비스 설정을 확인해 주세요. LLM_PROVIDER에는 openai 또는 openrouter를 사용합니다.")
     st.stop()
-MODEL = configured_model(PROVIDER, get_setting)
+shared_model = get_setting("RESEARCH_MODEL")
+MODEL = normalize_model(PROVIDER, shared_model) if shared_model else configured_model(PROVIDER, get_setting)
 LLM_API_KEY = get_setting(KEY_SETTINGS[PROVIDER])
 
 
@@ -157,23 +170,140 @@ def record(event_type: str, **fields: object) -> None:
         print("SUPABASE SAVE OK: session_start", flush=True)
 
 
-def current_phase(seconds_elapsed: float) -> tuple[int, str, str]:
-    return shared_current_phase(seconds_elapsed, SESSION_SECONDS)
+def elapsed_seconds() -> float:
+    return max(0.0, time.time() - st.session_state.started_at)
 
 
 def finish(reason: str) -> None:
     if st.session_state.status != "active":
         return
-    elapsed = max(0.0, time.time() - st.session_state.started_at)
-    record("session_end", reason=reason, elapsed_seconds=round(elapsed, 3), turns=len(st.session_state.messages))
+    record("session_end", reason=reason, elapsed_seconds=round(elapsed_seconds(), 3), turns=len(st.session_state.messages))
     st.session_state.status = "ended"
 
 
-def make_instructions(phase: tuple[int, str, str]) -> str:
-    elapsed = max(0.0, time.time() - st.session_state.started_at)
-    return build_instructions(
-        st.session_state.prompt_content, phase, elapsed, SESSION_SECONDS
+class ResponseGenerationError(ValueError):
+    def __init__(self, reason: str, retryable: bool = True):
+        super().__init__(reason)
+        self.reason = reason
+        self.retryable = retryable
+
+
+def is_retryable(exc: Exception) -> bool:
+    if isinstance(exc, ResponseGenerationError):
+        return exc.retryable
+    if isinstance(exc, APIConnectionError):
+        return True
+    status_code = getattr(exc, "status_code", None)
+    return isinstance(status_code, int) and (status_code in (408, 409, 429) or status_code >= 500)
+
+
+def generate_reply(phase: int):
+    mode = "final_summary" if phase == 4 else "free_conversation"
+    max_tokens = SUMMARY_MAX_OUTPUT_TOKENS if phase == 4 else CHAT_MAX_OUTPUT_TOKENS
+    extra = {"provider": {"data_collection": "deny"}} if PROVIDER == "openrouter" else None
+
+    for attempt in range(1, API_MAX_ATTEMPTS + 1):
+        result = None
+        if phase != 4 and elapsed_seconds() >= SESSION_SECONDS:
+            raise ResponseGenerationError("summary_due", retryable=False)
+        instructions = build_instructions(st.session_state.prompt_content, phase, elapsed_seconds())
+        try:
+            with create_llm_client(PROVIDER, LLM_API_KEY, timeout=API_TIMEOUT_SECONDS) as client:
+                result = client.responses.create(
+                    model=MODEL,
+                    instructions=instructions,
+                    input=st.session_state.messages,
+                    store=False,
+                    max_output_tokens=max_tokens,
+                    extra_body=extra,
+                )
+            status = getattr(result, "status", None)
+            if status == "incomplete":
+                reason = getattr(getattr(result, "incomplete_details", None), "reason", None)
+                raise ResponseGenerationError("incomplete_response", retryable=reason != "content_filter")
+            if status not in (None, "completed"):
+                raise ResponseGenerationError("non_completed_response", retryable=False)
+            content = (result.output_text or "").strip()
+            if not content:
+                raise ResponseGenerationError("empty_output")
+            try:
+                reply = parse_reply(content, phase)
+            except ValueError as exc:
+                raise ResponseGenerationError("invalid_sdt_response") from exc
+        except Exception as exc:
+            will_retry = (
+                attempt < API_MAX_ATTEMPTS
+                and is_retryable(exc)
+                and (phase == 4 or elapsed_seconds() < SESSION_SECONDS)
+            )
+            usage = getattr(result, "usage", None)
+            output_details = getattr(usage, "output_tokens_details", None)
+            response_error = getattr(result, "error", None)
+            # Store diagnostic metadata without raw errors or conversation excerpts.
+            record(
+                "api_error", phase=phase, mode=mode, attempt=attempt, max_attempts=API_MAX_ATTEMPTS,
+                will_retry=will_retry, elapsed_seconds=round(elapsed_seconds(), 3),
+                error_type=type(exc).__name__, failure_reason=getattr(exc, "reason", None),
+                status_code=getattr(exc, "status_code", None),
+                error_code=getattr(exc, "code", None) or getattr(response_error, "code", None),
+                request_id=getattr(exc, "request_id", None) or getattr(result, "_request_id", None),
+                response_id=getattr(result, "id", None), response_status=getattr(result, "status", None),
+                incomplete_reason=getattr(getattr(result, "incomplete_details", None), "reason", None),
+                input_tokens=getattr(usage, "input_tokens", None),
+                output_tokens=getattr(usage, "output_tokens", None),
+                reasoning_tokens=getattr(output_details, "reasoning_tokens", None),
+                max_output_tokens=max_tokens, timeout_seconds=API_TIMEOUT_SECONDS,
+            )
+            if not will_retry:
+                raise
+        else:
+            if attempt > 1:
+                record(
+                    "api_retry_success", phase=phase, mode=mode, attempt=attempt,
+                    response_id=result.id, elapsed_seconds=round(elapsed_seconds(), 3),
+                )
+            return result, reply
+
+
+def save_assistant(answer: str, result, phase: int) -> None:
+    usage = getattr(result, "usage", None)
+    record(
+        "message", role="assistant", phase=phase, mode="final_summary" if phase == 4 else "free_conversation",
+        elapsed_seconds=round(elapsed_seconds(), 3), text=answer, response_id=result.id,
+        input_tokens=getattr(usage, "input_tokens", None),
+        output_tokens=getattr(usage, "output_tokens", None),
     )
+    st.session_state.messages.append({"role": "assistant", "content": answer})
+
+
+def finalize_session() -> None:
+    if not st.session_state.get("summary_started", False):
+        record("phase_change", phase=4, phase_name=PHASES[4], elapsed_seconds=round(elapsed_seconds(), 3))
+        st.session_state.last_phase = 4
+        st.session_state.summary_started = True
+
+    with st.spinner("함께 나눈 이야기를 정리하고 있어요..."):
+        try:
+            result, (_, answer, outcome) = generate_reply(4)
+        except Exception:
+            st.session_state.summary_error = True
+            st.rerun()
+
+    if answer:
+        save_assistant(answer, result, 4)
+    st.session_state.summary_error = False
+    finish("time_limit" if outcome == "summary_complete" else outcome)
+    st.rerun()
+
+
+@st.fragment(run_every="1s")
+def show_clock() -> None:
+    if st.session_state.status != "active":
+        return
+    remaining = max(0, math.ceil(SESSION_SECONDS - elapsed_seconds()))
+    st.markdown(f"**남은 시간: {remaining // 60:02d}:{remaining % 60:02d}**")
+    if remaining == 0 and not st.session_state.get("summary_error", False):
+        st.rerun()
 
 
 st.title("감정 성찰")
@@ -207,6 +337,8 @@ if st.session_state.status == "not_started":
             st.session_state.prompt_content = prompt
             st.session_state.messages = []
             st.session_state.last_phase = 1
+            st.session_state.summary_started = False
+            st.session_state.summary_error = False
             # Start the experiment only after session_start was saved.
             record(
                 "session_start",
@@ -220,47 +352,20 @@ if st.session_state.status == "not_started":
             )
 
             st.session_state.status = "active"
+            greeting = make_greeting(participant)
+            record(
+                "message", role="assistant", phase=1, mode="free_conversation",
+                elapsed_seconds=round(elapsed_seconds(), 3), text=greeting,
+            )
+            st.session_state.messages.append({"role": "assistant", "content": greeting})
             st.rerun()
 
 else:
-    
-    st.markdown(
-        """
-        <div style="
-            font-size: 18px;
-            font-weight: 500;
-            line-height: 1.7;
-            margin-bottom: 16px;
-        ">
-            최근 부정적인 감정을 느꼈던 경험이나 상황에 대해 자유롭게 이야기해 주세요.
-        </div>
-        """,
-        unsafe_allow_html=True
-)
-
-
-    @st.fragment(run_every="1s")
-    def show_clock() -> None:
-        if st.session_state.status == "active":
-            remaining = max(0, math.ceil(SESSION_SECONDS - (time.time() - st.session_state.started_at)))
-            st.markdown(
-                f"""
-                <div style="
-                    font-size: 18px;
-                    font-weight: 700;
-                    margin: 10px 0 16px 0;
-                ">
-                    남은 시간: {remaining // 60:02d}:{remaining % 60:02d}
-                </div>
-                """,
-                unsafe_allow_html=True
-            )
-
-            if remaining <= 0:
-                finish("time_limit")
-                st.rerun()
-
-    show_clock()
+    if st.session_state.status == "active":
+        if elapsed_seconds() < SESSION_SECONDS:
+            show_clock()
+        else:
+            st.markdown("**남은 시간: 00:00**")
 
     for message in st.session_state.messages:
         with st.chat_message(message["role"]):
@@ -270,55 +375,53 @@ else:
         st.success(CLOSING_MESSAGE + "\n\n성찰이 종료되었습니다. 연구자의 다음 안내에 따라 주세요.")
     elif st.session_state.status == "storage_error":
         st.error("기록 저장 오류로 성찰이 중지되었습니다. 연구자에게 알려 주세요.")
+    elif elapsed_seconds() >= SESSION_SECONDS:
+        if st.session_state.get("summary_error", False):
+            st.error("최종 요약을 생성하지 못했습니다. 연구자에게 알려 주세요.")
+            if st.button("최종 요약 다시 시도", key="retry_summary"):
+                finalize_session()
+        else:
+            finalize_session()
     else:
+        phase = min(st.session_state.last_phase, 3)
         user_text = st.chat_input("메시지를 입력하세요", max_chars=4000)
         if user_text:
-            elapsed = time.time() - st.session_state.started_at
-            if elapsed >= SESSION_SECONDS:
-                finish("time_limit")
+            if elapsed_seconds() >= SESSION_SECONDS:
                 st.rerun()
-
-            phase = current_phase(elapsed)
-            if phase[0] != st.session_state.last_phase:
-                record("phase_change", phase=phase[0], phase_name=phase[1], elapsed_seconds=round(elapsed, 3))
-                st.session_state.last_phase = phase[0]
-
             st.session_state.messages.append({"role": "user", "content": user_text})
-            record("message", role="user", phase=phase[0], elapsed_seconds=round(elapsed, 3), text=user_text)
+            record(
+                "message", role="user", phase=phase, mode="free_conversation",
+                elapsed_seconds=round(elapsed_seconds(), 3), text=user_text,
+            )
             with st.chat_message("user"):
                 st.write(user_text)
-            with st.chat_message("assistant"):
-                with st.spinner("답변 작성 중..."):
-                    try:
-                        # 12/1: OpenRouter GPT-6 Luna 문서가 Chat Completions만 안내해서 그 방식으로 호출
-                        # (SelfGap 서버와 같은 방식, 참가자 대화가 학습에 쓰이는 제공사로는 보내지 않음)
-                        extra = {"provider": {"data_collection": "deny"}} if PROVIDER == "openrouter" else {}
-                        with create_llm_client(PROVIDER, LLM_API_KEY, timeout=45.0) as client:
-                            result = client.chat.completions.create(
-                                model=MODEL,
-                                messages=[{"role": "system", "content": make_instructions(phase)}]
-                                + [{"role": m["role"], "content": m["content"]} for m in st.session_state.messages],
-                                max_tokens=2000,
-                                extra_body=extra or None,
-                            )
-                        answer = (result.choices[0].message.content or "").strip()
-                        if not answer:
-                            raise ValueError("Empty model response")
-                    except Exception as exc:
-                        record("api_error", error_type=type(exc).__name__)
-                        st.error("응답을 생성하지 못했습니다. 연구자에게 알려 주세요.")
-                    else:
-                        st.write(answer)
-                        st.session_state.messages.append({"role": "assistant", "content": answer})
-                        usage = getattr(result, "usage", None)
-                        record(
-                            "message", role="assistant", phase=phase[0],
-                            elapsed_seconds=round(time.time() - st.session_state.started_at, 3),
-                            text=answer, response_id=result.id,
-                            input_tokens=getattr(usage, "prompt_tokens", None),
-                            output_tokens=getattr(usage, "completion_tokens", None),
-                        )
-                        if time.time() - st.session_state.started_at >= SESSION_SECONDS:
-                            finish("time_limit")
-            if st.session_state.status == "ended":
+
+            with st.spinner("답변 작성 중..."):
+                try:
+                    result, (next_phase, answer, outcome) = generate_reply(phase)
+                except Exception:
+                    if elapsed_seconds() >= SESSION_SECONDS:
+                        st.rerun()
+                    st.error(CHAT_ERROR_MESSAGE)
+                    st.stop()
+
+            if elapsed_seconds() >= SESSION_SECONDS and outcome not in STOP_OUTCOMES:
+                record(
+                    "response_not_shown", response_id=result.id, reason="summary_due",
+                    elapsed_seconds=round(elapsed_seconds(), 3),
+                )
+                st.rerun()
+
+            if next_phase != phase:
+                record(
+                    "phase_change", phase=next_phase, phase_name=PHASES[next_phase],
+                    elapsed_seconds=round(elapsed_seconds(), 3),
+                )
+            st.session_state.last_phase = next_phase
+            if answer:
+                save_assistant(answer, result, next_phase)
+                with st.chat_message("assistant"):
+                    st.write(answer)
+            if outcome in STOP_OUTCOMES:
+                finish(outcome)
                 st.rerun()
