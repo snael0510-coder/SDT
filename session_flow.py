@@ -63,17 +63,6 @@ def topic_exhausted(text: str) -> bool:
     ))
 
 
-def withdrawal_requested(text: str) -> bool:
-    compact = re.sub(r"[\s.!?。！？,]+", "", text)
-    return bool(re.fullmatch(
-        r"(?:이)?(?:연구|실험)(?:참여)?(?:를|을)?(?:철회|중단|그만)"
-        r"(?:합니다|하고싶어요|할게요|하겠습니다|할래요|해(?:주세요|줘)|할게)?"
-        r"|연구에서빠질게요|iwithdrawfromthestudy",
-        compact,
-        flags=re.IGNORECASE,
-    ))
-
-
 def read_prompt(root: Path) -> str:
     """Prefer the configured prompt when one is provided."""
     configured = os.getenv("SYSTEM_PROMPT", "").strip()
@@ -146,9 +135,8 @@ open-ended question. Use the selected focus key. Use "focus": "summary" for a co
 In a situation of immediate danger described in the safety guidelines, prioritize safety:
 give a brief supportive reply encouraging immediate human assistance or local emergency
 services as appropriate, and use "outcome": "safety_stop", the current phase and "focus": "none".
-The app handles explicit study withdrawal separately. Ordinary requests to stop talking use
-the pause outcome before the deadline. At the deadline generate the normal summary even if the
-participant paused or declined further questions.
+Requests to stop talking use the pause outcome before the deadline. At the deadline generate
+the normal summary even if the participant paused or declined further questions.
 Keep the phase, response format, and closing codes private.
 """
     )

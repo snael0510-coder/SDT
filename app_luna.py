@@ -38,7 +38,6 @@ from session_flow import (
     reply_phases,
     response_format,
     topic_exhausted,
-    withdrawal_requested,
 )
 
 ROOT = Path(__file__).resolve().parent
@@ -406,9 +405,6 @@ else:
             show_clock()
         else:
             st.markdown("**남은 시간: 00:00**")
-        if st.button("연구 참여 철회", key="withdraw_study"):
-            finish("participant_requested")
-            st.rerun()
 
     for message in st.session_state.messages:
         with st.chat_message(message["role"]):
@@ -433,9 +429,6 @@ else:
         user_text = st.chat_input("메시지를 입력하세요", max_chars=4000)
         if user_text:
             if elapsed_seconds() >= SESSION_SECONDS:
-                st.rerun()
-            if withdrawal_requested(user_text):
-                finish("participant_requested")
                 st.rerun()
             st.session_state.messages.append({"role": "user", "content": user_text})
             record(
