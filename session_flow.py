@@ -86,6 +86,31 @@ Keep the phase, response format, and closing codes private.
     )
 
 
+def response_format(phase: int) -> dict:
+    summary = phase == 4
+    reply = {"type": "string"}
+    if summary:
+        reply = {"anyOf": [reply, {"type": "array", "items": {"type": "string"}}]}
+    return {
+        "type": "json_schema",
+        "name": "sdt_reply",
+        "strict": True,
+        "schema": {
+            "type": "object",
+            "properties": {
+                "phase": {"type": "integer", "enum": [4] if summary else list(range(phase, 4))},
+                "reply": reply,
+                "outcome": {
+                    "type": "string",
+                    "enum": ["summary_complete" if summary else "continue", *STOP_OUTCOMES],
+                },
+            },
+            "required": ["phase", "reply", "outcome"],
+            "additionalProperties": False,
+        },
+    }
+
+
 def parse_reply(response: str, current_phase: int) -> tuple[int, str, str]:
     response = response.strip()
     lines = response.splitlines()

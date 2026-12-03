@@ -19,6 +19,7 @@ import streamlit as st
 from dotenv import load_dotenv
 from openai import APIConnectionError
 from llm_connection import (
+    DEFAULT_MODELS,
     KEY_SETTINGS,
     configured_model,
     configured_provider,
@@ -34,6 +35,7 @@ from session_flow import (
     build_instructions,
     parse_reply,
     read_prompt,
+    response_format,
 )
 
 ROOT = Path(__file__).resolve().parent
@@ -202,6 +204,12 @@ def generate_reply(phase: int):
     mode = "final_summary" if phase == 4 else "free_conversation"
     max_tokens = SUMMARY_MAX_OUTPUT_TOKENS if phase == 4 else CHAT_MAX_OUTPUT_TOKENS
     extra = {"provider": {"data_collection": "deny"}} if PROVIDER == "openrouter" else None
+    # Replay what the model returned while keeping the visible transcript separate.
+    history = [
+        {"role": message["role"], "content": message.get("model_content", message["content"])}
+        for message in st.session_state.messages
+    ]
+    structured_output = {"text": {"format": response_format(phase)}} if MODEL == DEFAULT_MODELS[PROVIDER] else {}
 
     for attempt in range(1, API_MAX_ATTEMPTS + 1):
         result = None
@@ -215,10 +223,11 @@ def generate_reply(phase: int):
                 result = client.responses.create(
                     model=MODEL,
                     instructions=instructions,
-                    input=st.session_state.messages,
+                    input=history,
                     store=False,
                     max_output_tokens=max_tokens,
                     extra_body=extra,
+                    **structured_output,
                 )
             status = getattr(result, "status", None)
             incomplete_reason = getattr(getattr(result, "incomplete_details", None), "reason", None)
@@ -279,7 +288,9 @@ def save_assistant(answer: str, result, phase: int) -> None:
         input_tokens=getattr(usage, "input_tokens", None),
         output_tokens=getattr(usage, "output_tokens", None),
     )
-    st.session_state.messages.append({"role": "assistant", "content": answer})
+    st.session_state.messages.append({
+        "role": "assistant", "content": answer, "model_content": result.output_text.strip(),
+    })
 
 
 def finalize_session() -> None:
