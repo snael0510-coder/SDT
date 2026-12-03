@@ -47,8 +47,9 @@ def get_server_prompt() -> str:
 LOG_DIR = ROOT / "logs"
 PROMPT_VERSION = os.getenv("PROMPT_VERSION", "SDT_Timed_V2")
 API_TIMEOUT_SECONDS = 60.0
-CHAT_MAX_OUTPUT_TOKENS = 3000
+CHAT_MAX_OUTPUT_TOKENS = 5000
 SUMMARY_MAX_OUTPUT_TOKENS = 4000
+TOKEN_LIMIT_RETRY_INCREMENT = 3000
 API_MAX_ATTEMPTS = 2
 CHAT_ERROR_MESSAGE = "응답을 생성하지 못했습니다. 한 번 더 말해주세요"
 
@@ -204,6 +205,8 @@ def generate_reply(phase: int):
 
     for attempt in range(1, API_MAX_ATTEMPTS + 1):
         result = None
+        status = None
+        incomplete_reason = None
         if phase != 4 and elapsed_seconds() >= SESSION_SECONDS:
             raise ResponseGenerationError("summary_due", retryable=False)
         instructions = build_instructions(st.session_state.prompt_content, phase, elapsed_seconds())
@@ -218,9 +221,9 @@ def generate_reply(phase: int):
                     extra_body=extra,
                 )
             status = getattr(result, "status", None)
+            incomplete_reason = getattr(getattr(result, "incomplete_details", None), "reason", None)
             if status == "incomplete":
-                reason = getattr(getattr(result, "incomplete_details", None), "reason", None)
-                raise ResponseGenerationError("incomplete_response", retryable=reason != "content_filter")
+                raise ResponseGenerationError("incomplete_response", retryable=incomplete_reason != "content_filter")
             if status not in (None, "completed"):
                 raise ResponseGenerationError("non_completed_response", retryable=False)
             content = (result.output_text or "").strip()
@@ -247,8 +250,8 @@ def generate_reply(phase: int):
                 status_code=getattr(exc, "status_code", None),
                 error_code=getattr(exc, "code", None) or getattr(response_error, "code", None),
                 request_id=getattr(exc, "request_id", None) or getattr(result, "_request_id", None),
-                response_id=getattr(result, "id", None), response_status=getattr(result, "status", None),
-                incomplete_reason=getattr(getattr(result, "incomplete_details", None), "reason", None),
+                response_id=getattr(result, "id", None), response_status=status,
+                incomplete_reason=incomplete_reason,
                 input_tokens=getattr(usage, "input_tokens", None),
                 output_tokens=getattr(usage, "output_tokens", None),
                 reasoning_tokens=getattr(output_details, "reasoning_tokens", None),
@@ -256,11 +259,14 @@ def generate_reply(phase: int):
             )
             if not will_retry:
                 raise
+            if status == "incomplete" and incomplete_reason == "max_output_tokens":
+                max_tokens += TOKEN_LIMIT_RETRY_INCREMENT
         else:
             if attempt > 1:
                 record(
                     "api_retry_success", phase=phase, mode=mode, attempt=attempt,
                     response_id=result.id, elapsed_seconds=round(elapsed_seconds(), 3),
+                    max_output_tokens=max_tokens,
                 )
             return result, reply
 
