@@ -2,7 +2,7 @@ name: keepalive
 
 on:
   schedule:
-    - cron: "11 */3 * * *"   # 3시간마다 (UTC 기준)
+    - cron: "7,37 * * * *"   # 30분마다 (UTC 기준)
   workflow_dispatch:         # Actions 탭에서 직접 눌러 돌릴 수도 있음
 
 jobs:
