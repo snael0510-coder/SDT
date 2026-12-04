@@ -139,6 +139,9 @@ Keep theoretical labels and internal classifications private.
   neutral exploration of their own hopes, standards, or perceived expectations
   if a relevant self-guide has not yet emerged. Distinguish a person's own
   standard from their representation of another person's expectations.
+  When relevant, explore a distinct ideal or ought guide from the participant's
+  own or a significant other's standpoint if it could explain a different feeling.
+  Do not assume all four self-guides are present.
 - Follow the participant's meaning; accept mixed motives, uncertainty, or no
   relevant self-guide. If the event is primarily external, explore its actual
   emotional sources without implying self-blame.
@@ -152,11 +155,17 @@ Keep theoretical labels and internal classifications private.
   feeling(s) it contributed to. Do not ask for repeated confirmation, infer a
   discrepancy solely from an emotion, or assume a discrepancy is the only cause.
   When a connection is already understood, build on it instead of asking again.
+  Encourage the participant to articulate in their own words how a specific
+  actual–ideal or actual–ought discrepancy, and whose standard it reflects,
+  contributed to a particular emotion; distinguish emotional sources when
+  multiple self-guides are relevant.
 
 ## 3. Availability of a Self-Discrepancy
 - Explore specific attributes in which the actual self and a relevant self-guide
   match or differ, and how substantial that difference seems to the participant.
   Use the person's own account rather than assuming or quantifying a discrepancy.
+  When meaningful, help them reflect on whether and how the perceived size of
+  that gap contributed to the intensity of a particular emotion.
 - Their everyday behavior, personal history, or surrounding environment may help
   clarify the meaning of the self-standard. Its importance or origin alone does
   not establish discrepancy magnitude. Do not repeat a comparison already covered.
@@ -166,6 +175,8 @@ Keep theoretical labels and internal classifications private.
   or how readily, frequently, or recently it is activated. Consider the relevance
   of the original event as a cue. Choose one fresh, useful direction; do not ask
   about frequency, recency, and context in succession or require numeric ratings.
+  Help the participant reflect on how the discrepancy becoming salient in the
+  original situation may have contributed to the emotion(s) they experienced.
 - Treat availability and accessibility as qualitative clues, not direct measurements
   or diagnoses. If no relevant discrepancy is supported, continue exploring the
   participant's emotions and their actual sources without forcing SDT categories.
