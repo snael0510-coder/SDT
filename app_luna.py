@@ -31,13 +31,16 @@ from session_flow import (
     CLOSING_MESSAGE,
     PAUSE_MESSAGE,
     PHASES,
+    RELATED_EXPERIENCE_END_SECONDS,
+    RELATED_EXPERIENCE_INVITE,
     SESSION_SECONDS,
+    STOP_OUTCOMES,
     build_instructions,
     parse_reply,
     read_prompt,
+    related_experience_focuses,
     reply_phases,
     response_format,
-    topic_exhausted,
 )
 
 ROOT = Path(__file__).resolve().parent
@@ -219,15 +222,24 @@ def generate_reply(phase: int):
         for message in st.session_state.messages
     )
     allowed = reply_phases(phase, explored_discrepancy)
-    structured_output = {"text": {"format": response_format(phase, allowed)}} if MODEL == DEFAULT_MODELS[PROVIDER] else {}
+    previous_focuses = {message["focus"] for message in st.session_state.messages if "focus" in message}
 
     for attempt in range(1, API_MAX_ATTEMPTS + 1):
         result = None
         status = None
         incomplete_reason = None
-        if phase != 4 and elapsed_seconds() >= SESSION_SECONDS:
+        elapsed = elapsed_seconds()
+        if phase != 4 and elapsed >= SESSION_SECONDS:
             raise ResponseGenerationError("summary_due", retryable=False)
-        instructions = build_instructions(st.session_state.prompt_content, phase, elapsed_seconds(), allowed)
+        related_focuses = related_experience_focuses(elapsed, previous_focuses)
+        instructions = build_instructions(
+            st.session_state.prompt_content, phase, allowed, related_focuses=related_focuses,
+        )
+        structured_output = {}
+        if MODEL == DEFAULT_MODELS[PROVIDER]:
+            structured_output = {
+                "text": {"format": response_format(phase, allowed, related_focuses=related_focuses)}
+            }
         try:
             with create_llm_client(PROVIDER, LLM_API_KEY, timeout=API_TIMEOUT_SECONDS) as client:
                 result = client.responses.create(
@@ -249,7 +261,9 @@ def generate_reply(phase: int):
             if not content:
                 raise ResponseGenerationError("empty_output")
             try:
-                reply = parse_reply(content, phase, allowed)
+                reply = parse_reply(content, phase, allowed, related_focuses=related_focuses)
+                if reply[3] == RELATED_EXPERIENCE_INVITE and elapsed_seconds() > RELATED_EXPERIENCE_END_SECONDS:
+                    raise ValueError("Related-experience invitation arrived after the permitted window")
             except ValueError as exc:
                 raise ResponseGenerationError("invalid_sdt_response") from exc
         except Exception as exc:
@@ -290,7 +304,7 @@ def generate_reply(phase: int):
             return result, reply
 
 
-def save_assistant(answer: str, result, phase: int, focus: str, *, model_content: str | None = None) -> None:
+def save_assistant(answer: str, result, phase: int, focus: str, *, outcome: str) -> None:
     usage = getattr(result, "usage", None)
     record(
         "message", role="assistant", phase=phase, focus=focus, mode="final_summary" if phase == 4 else "free_conversation",
@@ -298,18 +312,18 @@ def save_assistant(answer: str, result, phase: int, focus: str, *, model_content
         input_tokens=getattr(usage, "input_tokens", None),
         output_tokens=getattr(usage, "output_tokens", None),
     )
+    if outcome in ("pause", *STOP_OUTCOMES):
+        model_content = json.dumps({"phase": phase, "reply": answer, "outcome": outcome, "focus": focus}, ensure_ascii=False)
+    else:
+        model_content = result.output_text.strip()
     st.session_state.messages.append({
         "role": "assistant", "content": answer, "phase": phase, "focus": focus,
-        "model_content": result.output_text.strip() if model_content is None else model_content,
+        "model_content": model_content,
     })
 
 
-def acknowledge_pause(phase: int, result=None) -> None:
-    model_content = json.dumps(
-        {"phase": phase, "reply": PAUSE_MESSAGE, "outcome": "pause", "focus": "none"},
-        ensure_ascii=False,
-    )
-    save_assistant(PAUSE_MESSAGE, result, phase, "none", model_content=model_content)
+def acknowledge_pause(phase: int, result) -> None:
+    save_assistant(PAUSE_MESSAGE, result, phase, "none", outcome="pause")
     st.rerun()
 
 
@@ -329,7 +343,7 @@ def finalize_session() -> None:
             st.rerun()
 
     if answer:
-        save_assistant(answer, result, 4, focus)
+        save_assistant(answer, result, 4, focus, outcome=outcome)
     st.session_state.summary_error = False
     finish("time_limit" if outcome == "summary_complete" else outcome)
     st.rerun()
@@ -411,7 +425,7 @@ else:
             st.write(message["content"])
 
     if st.session_state.status == "ended":
-        if st.session_state.get("end_reason") in ("participant_requested", "safety_stop"):
+        if st.session_state.get("end_reason") in STOP_OUTCOMES:
             st.info("성찰이 중단되었습니다. 연구자의 안내를 받아 주세요.")
         else:
             st.success(CLOSING_MESSAGE + "\n\n성찰이 종료되었습니다. 연구자의 다음 안내에 따라 주세요.")
@@ -438,9 +452,6 @@ else:
             with st.chat_message("user"):
                 st.write(user_text)
 
-            if topic_exhausted(user_text):
-                acknowledge_pause(phase)
-
             with st.spinner("답변 작성 중..."):
                 try:
                     result, (next_phase, answer, outcome, focus) = generate_reply(phase)
@@ -450,7 +461,7 @@ else:
                     st.error(CHAT_ERROR_MESSAGE)
                     st.stop()
 
-            if elapsed_seconds() >= SESSION_SECONDS and outcome != "safety_stop":
+            if elapsed_seconds() >= SESSION_SECONDS and outcome not in STOP_OUTCOMES:
                 record(
                     "response_not_shown", response_id=result.id, reason="summary_due",
                     elapsed_seconds=round(elapsed_seconds(), 3),
@@ -467,9 +478,9 @@ else:
                 )
             st.session_state.last_phase = next_phase
             if answer:
-                save_assistant(answer, result, next_phase, focus)
+                save_assistant(answer, result, next_phase, focus, outcome=outcome)
                 with st.chat_message("assistant"):
                     st.write(answer)
-            if outcome == "safety_stop":
-                finish("safety_stop")
+            if outcome in STOP_OUTCOMES:
+                finish(outcome)
                 st.rerun()
